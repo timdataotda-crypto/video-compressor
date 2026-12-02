@@ -15,6 +15,7 @@ from app.core.bitrate import (
 from app.core.filters import build_vf_filter
 from app.core.validator import validate_size
 from app.ffmpeg.ffmpeg import FFmpegError, FFmpegRunner
+from app.ffmpeg.hardware import EncoderChoice
 from app.models.job import Job, JobStatus
 from app.utils.logger import get_logger
 from app.utils.paths import ensure_dir, get_temp_dir
@@ -198,8 +199,12 @@ class Compressor:
                     bitrate,
                 )
 
-            # CRF hybrid fallback after ABR exhausted
-            if self.crf_fallback and self.auto_retry:
+            # CRF hybrid fallback after ABR exhausted. Hanya libx264 yang
+            # mendukung CRF; encoder hardware akan mengulang bitrate yang sama
+            # berkali-kali, jadi fallback itu dilewati.
+            if self.crf_fallback and self.auto_retry and (
+                self._runner.last_encoder == EncoderChoice.LIBX264
+            ):
                 result = self._crf_fallback(
                     job=job,
                     source=source,

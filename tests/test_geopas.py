@@ -9,6 +9,7 @@ from app.geopas.client import (
     GeopasClient,
     GeopasError,
     _connect_error_message,
+    _intermediate_cert_dirs,
     _multipart_bytes,
     _ssl_context,
     extract_list,
@@ -557,6 +558,11 @@ def test_ssl_context_includes_sectigo_dv_r36_intermediate() -> None:
         for cert in _ssl_context().get_ca_certs()
     ]
     assert "Sectigo Public Server Authentication CA DV R36" in subjects
+
+
+def test_intermediate_cert_dirs_include_package_certs() -> None:
+    dirs = _intermediate_cert_dirs()
+    assert any((folder / "sectigo_public_server_authentication_ca_dv_r36.pem").is_file() for folder in dirs)
 
 
 def test_ssl_error_message() -> None:

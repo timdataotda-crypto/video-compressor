@@ -72,6 +72,10 @@ def _probe_encoder(encoder: str) -> bool:
     `ffmpeg -encoders` hanya melaporkan encoder yang dikompilasi, bukan yang
     didukung hardware. Build statis Windows selalu mencantumkan h264_nvenc dan
     h264_qsv walau GPU-nya tidak ada, jadi daftar itu tidak bisa dipercaya.
+
+    Ukuran dan bitrate probe harus mendekati encode nyata. VideoToolbox
+    menolak 320x240 (-12903) walau 1080p/4K berjalan normal, jadi probe kecil
+    membuat encoder hardware salah dinyatakan rusak.
     """
     binary = _ffmpeg_bin()
     if not binary:
@@ -84,9 +88,11 @@ def _probe_encoder(encoder: str) -> bool:
         "-f",
         "lavfi",
         "-i",
-        "color=c=black:s=320x240:r=10:d=0.5",
+        "color=c=black:s=1920x1080:r=30:d=0.5",
         "-c:v",
         encoder,
+        "-b:v",
+        "5000k",
         "-frames:v",
         "5",
         "-f",

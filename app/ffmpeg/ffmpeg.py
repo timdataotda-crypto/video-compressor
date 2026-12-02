@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -26,6 +27,9 @@ class FFmpegRunner:
         self.hardware = hardware
         self._proc: Optional[subprocess.Popen] = None
         self._cancelled = False
+        # Encoder yang dipakai pada encode terakhir (berubah ke libx264 bila
+        # encoder hardware gagal saat runtime).
+        self.last_encoder: Optional[EncoderChoice] = None
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -55,6 +59,7 @@ class FFmpegRunner:
         """
         self._cancelled = False
         encoder = detect_encoder(self.hardware)
+        self.last_encoder = encoder.name
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         try:
@@ -82,6 +87,7 @@ class FFmpegRunner:
             # (driver/GPU tidak ada). Jangan gagalkan job — ulangi dengan CPU.
             mark_encoder_unusable(encoder.name.value)
 
+        self.last_encoder = EncoderChoice.LIBX264
         self._encode_with(
             encoder=EncoderChoice.LIBX264,
             input_path=input_path,
@@ -212,9 +218,13 @@ class FFmpegRunner:
             str(binary),
             "-y",
             "-hide_banner",
-            "-i",
-            str(input_path),
         ]
+        # Decode drone 4K (HEVC/H.264) di CPU adalah beban besar di Apple Silicon.
+        # VideoToolbox men-decode di GPU; ffmpeg otomatis kembali ke decode
+        # software bila codec tidak didukung hardware.
+        if sys.platform == "darwin" and (self.hardware or "").lower() != "cpu":
+            cmd.extend(["-hwaccel", "videotoolbox"])
+        cmd.extend(["-i", str(input_path)])
 
         if scale_filter:
             cmd.extend(["-vf", scale_filter])

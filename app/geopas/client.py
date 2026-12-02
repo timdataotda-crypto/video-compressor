@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import base64
 import errno
 import http.client
 import json
 import secrets
 import ssl
+import sys
 from pathlib import Path
 from typing import Any, Optional
 from urllib.error import HTTPError, URLError
@@ -14,6 +16,9 @@ from urllib.request import Request, urlopen
 import certifi
 
 from app.geopas.models import PaketPekerjaan, PaketSearchResult, Wilayah
+from app.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 _MAX_VIDEO_BYTES = 50 * 1024 * 1024
 _PAGE_SIZE = 500
@@ -332,22 +337,33 @@ class GeopasClient:
         if extra_headers:
             headers.update(extra_headers)
         req = Request(url, data=data, headers=headers, method=method)
-        try:
-            with urlopen(
-                req,
-                timeout=timeout or self.timeout,
-                context=_ssl_context(),
-            ) as resp:
-                raw = resp.read()
-                status = getattr(resp, "status", 200)
-        except HTTPError as exc:
-            raw = exc.read()
-            payload = _decode_json(raw)
-            raise GeopasError(
-                extract_message(payload, f"HTTP {exc.code} pada {path}")
-            ) from exc
-        except (URLError, ssl.SSLError, TimeoutError, OSError) as exc:
-            raise GeopasError(_connect_error_message(exc)) from exc
+        last_exc: BaseException | None = None
+        for attempt in (1, 2):
+            try:
+                with urlopen(
+                    req,
+                    timeout=timeout or self.timeout,
+                    context=_ssl_context(),
+                ) as resp:
+                    raw = resp.read()
+                    status = getattr(resp, "status", 200)
+                last_exc = None
+                break
+            except HTTPError as exc:
+                raw = exc.read()
+                payload = _decode_json(raw)
+                raise GeopasError(
+                    extract_message(payload, f"HTTP {exc.code} pada {path}")
+                ) from exc
+            except (URLError, ssl.SSLError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                if attempt == 1 and _is_ssl_error(exc):
+                    logger.warning("SSL Geopas gagal, coba unduh intermediate: %s", exc)
+                    _refresh_intermediate_from_aia()
+                    continue
+                raise GeopasError(_connect_error_message(exc)) from exc
+        if last_exc is not None:
+            raise GeopasError(_connect_error_message(last_exc)) from last_exc
         payload = _decode_json(raw)
         if isinstance(payload, dict) and payload.get("success") is False:
             raise GeopasError(extract_message(payload, f"Permintaan {path} ditolak."))
@@ -421,6 +437,102 @@ class GeopasClient:
 
 
 _INTERMEDIATE_CERTS_DIR = Path(__file__).resolve().parent / "certs"
+_AIA_FALLBACK_URL = (
+    "http://crt.sectigo.com/SectigoPublicServerAuthenticationCADVR36.crt"
+)
+
+
+def _certifi_cafile() -> str:
+    path = Path(certifi.where())
+    if path.is_file():
+        return str(path)
+    for candidate in _extra_ca_candidates():
+        if candidate.is_file():
+            logger.info("Memakai cacert cadangan: %s", candidate)
+            return str(candidate)
+    return str(path)
+
+
+def _extra_ca_candidates() -> list[Path]:
+    from app.utils.paths import get_meipass, get_project_root
+
+    roots = [get_project_root()]
+    meipass = get_meipass()
+    if meipass is not None:
+        roots.append(meipass)
+        roots.append(meipass.parent / "Resources")
+    exe_parent = Path(sys.executable).resolve().parent
+    roots.append(exe_parent.parent / "Resources")
+    return [root / "certifi" / "cacert.pem" for root in roots]
+
+
+def _intermediate_cert_dirs() -> list[Path]:
+    from app.utils.paths import get_meipass, get_project_root, get_user_data_dir
+
+    dirs = [
+        _INTERMEDIATE_CERTS_DIR,
+        get_project_root() / "app" / "geopas" / "certs",
+        get_user_data_dir() / "certs",
+    ]
+    meipass = get_meipass()
+    if meipass is not None:
+        dirs.append(meipass / "app" / "geopas" / "certs")
+        dirs.append(meipass.parent / "Resources" / "app" / "geopas" / "certs")
+    exe_parent = Path(sys.executable).resolve().parent
+    dirs.append(exe_parent.parent / "Resources" / "app" / "geopas" / "certs")
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for folder in dirs:
+        key = str(folder)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(folder)
+    return unique
+
+
+def _intermediate_pem_files() -> list[Path]:
+    found: list[Path] = []
+    seen: set[str] = set()
+    for folder in _intermediate_cert_dirs():
+        if not folder.is_dir():
+            continue
+        for pem in sorted(folder.glob("*.pem")):
+            key = str(pem.resolve()) if pem.exists() else str(pem)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(pem)
+    return found
+
+
+def _cached_aia_pem() -> Path:
+    from app.utils.paths import get_user_data_dir
+
+    folder = get_user_data_dir() / "certs"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "sectigo_public_server_authentication_ca_dv_r36.pem"
+
+
+def _der_to_pem(der: bytes) -> str:
+    body = base64.encodebytes(der).decode("ascii")
+    return "-----BEGIN CERTIFICATE-----\n" + body + "-----END CERTIFICATE-----\n"
+
+
+def _refresh_intermediate_from_aia() -> Path | None:
+    """Unduh intermediate Sectigo jika server tidak mengirim chain lengkap."""
+    dest = _cached_aia_pem()
+    try:
+        with urlopen(_AIA_FALLBACK_URL, timeout=15) as resp:
+            der = resp.read()
+        if not der:
+            return None
+        dest.write_text(_der_to_pem(der), encoding="ascii")
+        logger.info("Intermediate Geopas disimpan ke %s", dest)
+        return dest
+    except (OSError, URLError, TimeoutError, ValueError) as exc:
+        logger.warning("Gagal mengunduh intermediate Geopas: %s", exc)
+        return None
 
 
 def _ssl_context() -> ssl.SSLContext:
@@ -429,27 +541,38 @@ def _ssl_context() -> ssl.SSLContext:
     Server Geopas tidak mengirim intermediate Sectigo DV R36, dan OpenSSL tidak
     mengunduhnya lewat AIA seperti browser/Keychain, jadi intermediate ikut dibundle.
     """
-    ctx = ssl.create_default_context(cafile=certifi.where())
-    if _INTERMEDIATE_CERTS_DIR.is_dir():
-        for pem in sorted(_INTERMEDIATE_CERTS_DIR.glob("*.pem")):
-            ctx.load_verify_locations(cafile=str(pem))
+    pems = _intermediate_pem_files()
+    if not pems:
+        cached = _cached_aia_pem()
+        if not cached.is_file():
+            _refresh_intermediate_from_aia()
+        pems = _intermediate_pem_files()
+    ctx = ssl.create_default_context(cafile=_certifi_cafile())
+    for pem in pems:
+        ctx.load_verify_locations(cafile=str(pem))
+    if not pems:
+        logger.warning("Intermediate Geopas tidak ditemukan; verifikasi SSL mungkin gagal")
     return ctx
+
+
+def _is_ssl_error(exc: BaseException) -> bool:
+    reason = getattr(exc, "reason", exc)
+    text = str(reason).lower()
+    return (
+        isinstance(exc, ssl.SSLError)
+        or isinstance(reason, ssl.SSLError)
+        or "certificate_verify_failed" in text
+        or ("ssl" in text and "certificate" in text)
+    )
 
 
 def _connect_error_message(exc: BaseException) -> str:
     reason = getattr(exc, "reason", exc)
-    text = str(reason)
-    lowered = text.lower()
-    if (
-        isinstance(exc, ssl.SSLError)
-        or isinstance(reason, ssl.SSLError)
-        or "certificate_verify_failed" in lowered
-        or ("ssl" in lowered and "certificate" in lowered)
-    ):
+    if _is_ssl_error(exc):
         return (
             "Tidak dapat terhubung ke Geopas: koneksi SSL gagal "
-            "(sertifikat tidak dapat diverifikasi). "
-            "Pastikan tanggal/jam Mac benar dan jaringan mengizinkan "
+            "(sertifikat server tidak dapat diverifikasi). "
+            "Pakai aplikasi versi terbaru, dan pastikan jaringan mengizinkan "
             "https://geopas.satgasprr.go.id"
         )
     return f"Tidak dapat terhubung ke Geopas: {reason}"
